@@ -18,17 +18,19 @@ the relay replies <code>{type: 'auth', login}</code> or an error.
 decapi status check on channels outside the join set, answered with
 the same <code>{type: 'stream'}</code> reports.</p>
 <script>
-// Anonymous read-only IRC-over-WebSocket relay for hosts whose CSP forbids
-// external connect-src (e.g. neocities). GitHub Pages serves no CSP, so the
-// WebSocket to Twitch works here and lines are forwarded to the embedder.
+// IRC-over-WebSocket relay: every external network call the chat needs
+// concentrates in this iframe, so the embedder page never opens sockets or
+// api fetches itself. The page embeds a vendored same-origin copy of this
+// file (relay.html); the GitHub Pages mirror of it is the fallback for the
+// day a host CSP tightens connect-src, since Pages serves no CSP.
 (() => {
   const WS_URL = 'wss://irc-ws.chat.twitch.tv:443';
   let ws;
   const channels = new Set(); // joined channels; every message tags its own
   let relayLive = false; // set once the socket has delivered channel data
   const MAX_CHANNELS = 6;
-  // Open Graph previews come from a Cloudflare worker - the embedder's
-  // connect-src is 'self', and arbitrary page fetches need a server anyway
+  // Open Graph previews come from a Cloudflare worker - arbitrary page
+  // fetches need a server anyway since most sites answer no CORS at all
   const PEEK_URL = 'https://hasanabi-chat-thing-linkpeek.github-76c.workers.dev/';
   let reconnectAttempt = 0;
   let peer = null; // { source, origin } of the embedding page
@@ -42,6 +44,25 @@ the same <code>{type: 'stream'}</code> reports.</p>
     send({ type: 'status', state });
   }
 
+  // a read-only snapshot for diagnosing the pipe from the embedder or a
+  // console - the internals stay closed over otherwise
+  window.relayState = () => ({
+    ws: ws ? ws.readyState : -1, channels: [...channels], live: relayLive,
+    authed: !!(auth && auth.login), lastIrcAgo: lastIrcAt ? Math.round((Date.now() - lastIrcAt) / 1000) : -1,
+    peer: !!peer, esub: esub ? esub.readyState : -1, esubSubbed, reconnectAttempt,
+  });
+
+  // twitch never closes a dead socket cleanly - a zombie connection just
+  // goes silent, and no close event ever fires the reconnect logic. The
+  // server pings every few minutes even when every channel is quiet, so
+  // any traffic pets this clock and six silent minutes means the socket
+  // is a zombie: close it and let the usual close handler rejoin
+  let lastIrcAt = 0;
+  setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN || !lastIrcAt) return;
+    if (Date.now() - lastIrcAt > 6 * 60000) { try { ws.close(); } catch {} }
+  }, 30000);
+
   function connect() {
     // a stray timer or repeat join must not stack a second socket on a
     // live one - the loser would keep forwarding lines alongside it
@@ -50,6 +71,7 @@ the same <code>{type: 'stream'}</code> reports.</p>
     const s = ws = new WebSocket(WS_URL);
 
     s.onopen = () => {
+      lastIrcAt = Date.now(); // birth grace - the handshake pets it next
       s.send('CAP REQ :twitch.tv/tags twitch.tv/commands');
       if (auth) {
         s.send('PASS oauth:' + auth.token);
@@ -62,6 +84,7 @@ the same <code>{type: 'stream'}</code> reports.</p>
     };
 
     s.onmessage = (evt) => {
+      lastIrcAt = Date.now();
       const lines = evt.data.split('\r\n').filter(Boolean);
       for (const line of lines) {
         if (line.startsWith('PING')) s.send('PONG :tmi.twitch.tv');
@@ -141,8 +164,8 @@ the same <code>{type: 'stream'}</code> reports.</p>
   }
 
   // ---- third-party emote sets (7TV/BTTV/FFZ), refetched every 10 min ----
-  // The embedder's CSP blocks fetch() but allows img-src *, so the relay
-  // resolves the sets here and forwards a plain name -> CDN url map.
+  // The relay resolves the sets here and forwards a plain name -> CDN url
+  // map, keeping one fetch schedule rather than one per embedder client.
   const EMOTE_POLL_MS = 10 * 60 * 1000;
   let emoteTimer = null;
   const lastEmoteJson = new Map(); // channel -> last payload sent for it
@@ -357,8 +380,8 @@ the same <code>{type: 'stream'}</code> reports.</p>
   }
 
   // ---- user auth: the embedder hands over an implicit-grant token; ----
-  // validating it here (no CSP on this origin) yields the login, then the
-  // socket reconnects with user creds so PRIVMSG can be sent as them.
+  // validating it yields the login and user id, then the socket reconnects
+  // with user creds so PRIVMSG can be sent as them.
   async function validateToken(token) {
     try {
       const j = await fetch('https://id.twitch.tv/oauth2/validate', {
@@ -374,6 +397,7 @@ the same <code>{type: 'stream'}</code> reports.</p>
       if (!auth && !authPending) return;
       auth = null;
       authPending = '';
+      esubKick();
       send({ type: 'auth', login: null });
       if (ws) ws.close();
       return;
@@ -388,9 +412,197 @@ the same <code>{type: 'stream'}</code> reports.</p>
     authPending = '';
     if (!v) { send({ type: 'auth', error: 'token rejected' }); return; }
     if (auth && auth.token === token) { send({ type: 'auth', login: auth.login }); return; }
-    auth = { token, login: v.login };
+    auth = { token, login: v.login, userId: v.user_id, clientId: v.client_id, scopes: v.scope || [] };
+    esubDead = false; // a fresh token re-opens whatever an old one killed
+    esubKick();
     send({ type: 'auth', login: v.login, scopes: v.scope });
     if (ws) ws.close(); // reconnect logs in as the user and re-joins
+  }
+
+  // ---- helix api: actions the irc gateway never carried ----
+  // Slash commands over IRC died in february 2023 - moderation and
+  // whispers are Helix calls on the user token now. The validate answer
+  // already carries the client_id and user_id a token belongs to, so no
+  // extra lookup is needed for the caller's own identity.
+  async function helix(path, options = {}) {
+    if (!auth) return { status: 0, json: { message: 'not logged in' } };
+    try {
+      const r = await fetch('https://api.twitch.tv/helix' + path, {
+        ...options,
+        headers: {
+          Authorization: 'Bearer ' + auth.token,
+          'Client-Id': auth.clientId,
+          ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      const json = r.status === 204 ? null : await r.json().catch(() => null);
+      return { status: r.status, json };
+    } catch { return { status: 0, json: null }; }
+  }
+
+  // login -> twitch user id, resolved once and cached; helix moderations
+  // key on ids rather than the logins chat lines carry
+  const userIds = new Map();
+  async function userIdFor(login) {
+    if (userIds.has(login)) return userIds.get(login);
+    const { json } = await helix('/users?login=' + encodeURIComponent(login));
+    const id = json && Array.isArray(json.data) && json.data[0] && json.data[0].id;
+    if (id) userIds.set(login, id);
+    return id || null;
+  }
+
+  // a short human reason for a failed helix call: scope gaps mean the
+  // token predates the scopes the feature needs, so it names the fix
+  function helixError(status, json, what) {
+    const msg = (json && typeof json.message === 'string' && json.message) || '';
+    if (status === 401) return `twitch needs a fresh login for ${what} - sign out and in again`;
+    if (status === 403) return `no moderator permission for ${what} here`;
+    if (status === 0) return 'no answer from twitch';
+    return msg ? `${msg} (${status})` : `twitch rejected ${what} (${status})`;
+  }
+
+  // timeout/ban/delete as the embedder asks; the answer echoes the ask's
+  // id so the page can settle the button it armed
+  async function modAction(d) {
+    const reply = (ok, error) => send({ type: 'mod', id: d.id, ok, error: error || '' });
+    if (!auth) return reply(false, 'not logged in');
+    const channel = String(d.channel || '').toLowerCase();
+    const login = String(d.login || '').toLowerCase();
+    if (!/^[a-z0-9_]{2,25}$/.test(channel)) return reply(false, 'bad channel');
+    const broadId = await userIdFor(channel);
+    if (!broadId) return reply(false, `no twitch user named ${channel}`);
+    if (d.action === 'del') {
+      if (!/^[0-9a-f-]{8,64}$/i.test(d.mid || '')) return reply(false, 'no message id on the row');
+      const q = `?broadcaster_id=${broadId}&moderator_id=${auth.userId}&message_id=${d.mid}`;
+      const { status, json } = await helix('/moderation/chat' + q, { method: 'DELETE' });
+      if (status === 204) return reply(true);
+      return reply(false, helixError(status, json, 'message deletion'));
+    }
+    if (!/^[a-z0-9_]{1,25}$/.test(login)) return reply(false, 'bad target');
+    const targetId = await userIdFor(login);
+    if (!targetId) return reply(false, `no twitch user named ${login}`);
+    const q = `?broadcaster_id=${broadId}&moderator_id=${auth.userId}`;
+    const data = { user_id: targetId };
+    if (d.action === 'to') data.duration = 600;
+    const { status, json } = await helix('/moderation/bans' + q,
+      { method: 'POST', body: JSON.stringify({ data }) });
+    if (status === 200) return reply(true);
+    return reply(false, helixError(status, json, d.action === 'to' ? 'timeouts' : 'bans'));
+  }
+
+  // a whisper out: helix posts it as the authed user, 204 on success.
+  // twitch silently drops suspected spam even then, so 'ok' means
+  // accepted rather than delivered - the honest ceiling of the api
+  async function whisperSend(d) {
+    const reply = (ok, error) => send({ type: 'wsend', id: d.id, ok, error: error || '' });
+    if (!auth) return reply(false, 'not logged in');
+    const login = String(d.to || '').toLowerCase();
+    if (!/^[a-z0-9_]{1,25}$/.test(login)) return reply(false, 'bad recipient');
+    const text = String(d.text || '').trim();
+    if (!text) return reply(false, 'empty message');
+    const toId = await userIdFor(login);
+    if (!toId) return reply(false, `no twitch user named ${login}`);
+    const q = `?from_user_id=${auth.userId}&to_user_id=${toId}`;
+    const { status, json } = await helix('/whispers' + q,
+      { method: 'POST', body: JSON.stringify({ message: text.slice(0, 500) }) });
+    if (status === 204) return reply(true);
+    return reply(false, helixError(status, json, 'whispers'));
+  }
+
+  // ---- whisper receive: eventsub websocket on the user token ----
+  // irc stopped carrying whispers in 2023 - the replacement is a
+  // user.whisper.message subscription delivered over this socket. The
+  // server's welcome carries the session id and the subscription must
+  // post within ten seconds of it or the connection closes
+  let esub = null;
+  let esubSubbed = false; // a subscription lives on the current session
+  let esubTries = 0;      // backoff for reconnects, dead after scope failures
+  let esubDead = false;   // subscription refused - permanent until re-auth
+  const esubMsgSeen = new Set(); // eventsub message ids, dedupe window
+
+  const esubScoped = () => auth && (auth.scopes.includes('user:manage:whispers')
+    || auth.scopes.includes('user:read:whispers'));
+
+  function esubClose() {
+    if (esub) { const s = esub; esub = null; try { s.close(); } catch {} }
+    esubSubbed = false;
+  }
+
+  async function esubSubscribe(session) {
+    const { status } = await helix('/eventsub/subscriptions', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'user.whisper.message', version: '1',
+        condition: { user_id: auth.userId },
+        transport: { method: 'websocket', session_id: session },
+      }),
+    });
+    if (status === 202) { esubSubbed = true; return; }
+    // a refusal is almost always the token's scopes - retrying the same
+    // ask forever would just ping-pong the socket, so the feature sleeps
+    // until the next login changes what the token can do
+    if (status >= 400 && status < 500) { esubDead = true; esubClose(); }
+  }
+
+  function esubConnect(url) {
+    if (!esubScoped() || esubDead) return;
+    if (esub && esub.readyState !== WebSocket.CLOSED && esub.readyState !== WebSocket.CLOSING) return;
+    // a reconnect url carries the session and its subscriptions over;
+    // a fresh connect answers the welcome with a new subscription
+    const migrated = !!url;
+    const s = esub = new WebSocket(url || 'wss://eventsub.wss.twitch.tv/ws');
+    s.onmessage = (evt) => {
+      let m;
+      try { m = JSON.parse(evt.data); } catch { return; }
+      const meta = m && m.metadata, payload = m && m.payload;
+      if (!meta || !payload) return;
+      if (meta.message_type === 'session_welcome') {
+        if (!(payload.session && payload.session.id)) return;
+        esubTries = 0;
+        if (migrated) esubSubbed = true;
+        else if (s === esub) esubSubscribe(payload.session.id);
+        return;
+      }
+      if (meta.message_type === 'session_reconnect') {
+        const ru = payload.session && payload.session.reconnect_url;
+        if (!ru) return;
+        // the new socket inherits the subscriptions; close after the
+        // replacement exists so the swap stays one continuous feed
+        if (s === esub) esub = null;
+        try { s.close(); } catch {}
+        esubConnect(ru);
+        return;
+      }
+      if (meta.message_type === 'notification' && payload.subscription
+          && payload.subscription.type === 'user.whisper.message') {
+        if (esubMsgSeen.has(meta.message_id)) return;
+        esubMsgSeen.add(meta.message_id);
+        if (esubMsgSeen.size > 200) esubMsgSeen.delete(esubMsgSeen.values().next().value);
+        const ev = payload.event || {};
+        const w = ev.whisper || {};
+        if (typeof w.text === 'string' && /^[a-z0-9_]{1,25}$/i.test(ev.from_user_login || ''))
+          send({ type: 'whisper', id: String(ev.whisper_id || meta.message_id),
+            from: ev.from_user_login, name: String(ev.from_user_name || ev.from_user_login),
+            text: w.text.slice(0, 500), ts: meta.message_timestamp || '' });
+      }
+    };
+    s.onclose = () => {
+      if (s !== esub) return;
+      esub = null;
+      esubSubbed = false;
+      if (!esubScoped() || esubDead) return;
+      const delay = Math.min(1000 * 2 ** esubTries, 30000);
+      esubTries++;
+      setTimeout(() => esubConnect(), delay);
+    };
+    s.onerror = () => { if (s === esub) try { s.close(); } catch {} };
+  }
+
+  // auth changes decide whether the socket should exist at all
+  function esubKick() {
+    if (esubScoped() && !esubDead) esubConnect();
+    else esubClose();
   }
 
   // ---- nitter instance selection ----
@@ -726,9 +938,8 @@ the same <code>{type: 'stream'}</code> reports.</p>
       }
       return;
     }
-    // twitch emote sets: the embedder's CSP blocks direct api calls, so
-    // ivr.fi lookups go through here like the tweet previews; ivr caps at
-    // 100 set ids per call
+    // twitch emote sets: ivr.fi lookups go through here like the tweet
+    // previews; ivr caps at 100 set ids per call
     if (d.type === 'twsets') {
       if (peer && event.source === peer.source && event.origin === peer.origin
           && /^[\d,]{1,40000}$/.test(d.ids || '')) {
@@ -743,10 +954,10 @@ the same <code>{type: 'stream'}</code> reports.</p>
       }
       return;
     }
-    // image paste uploads: the embedder's CSP stops its own post, so the
-    // blob crosses the iframe boundary (structured clone carries File)
-    // and the relay multipart-posts it to catbox - a durable host with a
-    // plain files.catbox.moe url the page can drop straight into chat
+    // image paste uploads: the blob crosses the iframe boundary
+    // (structured clone carries File) and the relay multipart-posts it to
+    // catbox - a durable host with a plain files.catbox.moe url the page
+    // can drop straight into chat
     if (d.type === 'upload') {
       if (peer && event.source === peer.source && event.origin === peer.origin
           && /^\d+$/.test(d.id || '') && d.blob instanceof Blob
@@ -789,6 +1000,21 @@ the same <code>{type: 'stream'}</code> reports.</p>
           })
           .catch(() => send({ type: 'logs', channel: d.channel, day: d.day, lines: null, done: true }));
       }
+      return;
+    }
+    // moderation actions: helix calls on the user token, answered with
+    // the ask's id so the page can settle the exact button it armed
+    if (d.type === 'mod') {
+      if (peer && event.source === peer.source && event.origin === peer.origin
+          && typeof d.id === 'number' && d.id > 0 && d.id < 1e9
+          && ['to', 'ban', 'del'].includes(d.action)) modAction(d);
+      return;
+    }
+    // whisper sends ride the same serial-answer shape as moderations
+    if (d.type === 'wsend') {
+      if (peer && event.source === peer.source && event.origin === peer.origin
+          && typeof d.id === 'number' && d.id > 0 && d.id < 1e9
+          && typeof d.text === 'string' && d.text.length <= 10000) whisperSend(d);
       return;
     }
     if (d.type === 'send') {
