@@ -141,25 +141,43 @@ the same <code>{type: 'stream'}</code> reports.</p>
     return d;
   }
 
+  // decapi answers rate-limit pressure with an empty or error body
+  // rather than a verdict - a real verdict either says 'offline' or
+  // reads as a duration, so anything else retries once before it
+  // counts. a first probe has no prior verdict for the page to stand
+  // on, and a false dark can misdirect the left host's one-shot boot
+  // decide, not just flap a menu dot
+  const decapiVerdict = (uptime) =>
+    /offline|not streaming/i.test(uptime) ||
+    /\d+\s*(?:second|minute|hour|day|week|month|year)s?\b/i.test(uptime);
+  async function streamReport(ch) {
+    for (let attempt = 0; ; attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 2000));
+      try {
+        const [uptime, viewers, title, disp] = await Promise.all([
+          fetch(`https://decapi.me/twitch/uptime/${ch}`).then((r) => r.text()),
+          fetch(`https://decapi.me/twitch/viewercount/${ch}`).then((r) => r.text()),
+          fetch(`https://decapi.me/twitch/title/${ch}`).then((r) => r.text()),
+          dispName(ch),
+        ]);
+        const u = uptime.trim();
+        // a still-degenerate retry goes out as-is - the page keeps any
+        // prior verdict on an unparseable report either way
+        if (decapiVerdict(u) || attempt)
+          return { uptime: u, viewers: viewers.trim(), title: title.trim(), disp: disp || '' };
+      } catch {
+        // both rounds throwing answers nothing, like the singleton
+        // fetch failure before - the page's last verdict stands
+        if (attempt) return null;
+      }
+    }
+  }
+
   async function pollStream() {
     if (!peer || !channels.size) return;
     for (const channel of channels) {
-      try {
-        const [uptime, viewers, title, disp] = await Promise.all([
-          fetch(`https://decapi.me/twitch/uptime/${channel}`).then((r) => r.text()),
-          fetch(`https://decapi.me/twitch/viewercount/${channel}`).then((r) => r.text()),
-          fetch(`https://decapi.me/twitch/title/${channel}`).then((r) => r.text()),
-          dispName(channel),
-        ]);
-        send({
-          type: 'stream',
-          channel,
-          uptime: uptime.trim(),
-          viewers: viewers.trim(),
-          title: title.trim(),
-          disp: disp || '',
-        });
-      } catch (e) { /* keep last state on transient failure */ }
+      const rep = await streamReport(channel);
+      if (rep) send({ type: 'stream', channel, ...rep });
     }
   }
 
@@ -802,15 +820,8 @@ the same <code>{type: 'stream'}</code> reports.</p>
         const probe = async () => {
           let ch;
           while ((ch = queue.shift())) {
-            try {
-              const [uptime, viewers, title, disp] = await Promise.all([
-                fetch(`https://decapi.me/twitch/uptime/${ch}`).then((r) => r.text()),
-                fetch(`https://decapi.me/twitch/viewercount/${ch}`).then((r) => r.text()),
-                fetch(`https://decapi.me/twitch/title/${ch}`).then((r) => r.text()),
-                dispName(ch),
-              ]);
-              send({ type: 'stream', channel: ch, uptime: uptime.trim(), viewers: viewers.trim(), title: title.trim(), disp: disp || '' });
-            } catch {}
+            const rep = await streamReport(ch);
+            if (rep) send({ type: 'stream', channel: ch, ...rep });
           }
         };
         for (let i = Math.min(4, queue.length); i > 0; i--) probe();
